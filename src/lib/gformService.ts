@@ -1,5 +1,5 @@
 import { ExamResult, GFormSchema } from '../types';
-import { triggerAppSync } from './sheetsService';
+import { triggerAppSync, fetchCloudAppSettings, saveCloudAppSettings } from './sheetsService';
 import {
   extractGFormId,
   getKnownGFormSchema,
@@ -234,20 +234,37 @@ export async function fetchServerGFormConfig(): Promise<{
   let fetchedUrl: string | null = null;
   let fetchedSchema: GFormSchema | null = null;
 
+  // 1. Prioritize cross-device Google Spreadsheet / Apps Script v2 config
   try {
-    const res = await fetch('/api/gform/config', { cache: 'no-store' });
-    if (res.ok) {
-      const data = await res.json();
-      if (data?.success && typeof data.gformUrl === 'string' && isValidGFormUrl(data.gformUrl)) {
-        fetchedUrl = normalizeGFormViewUrl(data.gformUrl);
-        saveCachedGFormUrl(fetchedUrl);
-      }
-      if (data?.gformSchema && typeof data.gformSchema === 'object') {
-        fetchedSchema = data.gformSchema as GFormSchema;
+    const cloud = await fetchCloudAppSettings();
+    if (cloud && typeof cloud.gformUrl === 'string' && isValidGFormUrl(cloud.gformUrl)) {
+      fetchedUrl = normalizeGFormViewUrl(cloud.gformUrl);
+      saveCachedGFormUrl(fetchedUrl);
+      if (cloud.gformSchema && typeof cloud.gformSchema === 'object') {
+        fetchedSchema = cloud.gformSchema;
       }
     }
   } catch {
-    // Ignore static hosting 404
+    // Fallback to local Express server
+  }
+
+  // 2. Fallback to AI Studio local Express server config
+  if (!fetchedUrl) {
+    try {
+      const res = await fetch('/api/gform/config', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success && typeof data.gformUrl === 'string' && isValidGFormUrl(data.gformUrl)) {
+          fetchedUrl = normalizeGFormViewUrl(data.gformUrl);
+          saveCachedGFormUrl(fetchedUrl);
+        }
+        if (data?.gformSchema && typeof data.gformSchema === 'object') {
+          fetchedSchema = data.gformSchema as GFormSchema;
+        }
+      }
+    } catch {
+      // Ignore static hosting 404
+    }
   }
 
   if (!fetchedUrl) return null;
@@ -286,6 +303,7 @@ export async function fetchServerGFormUrl(): Promise<string | null> {
 
 export async function saveServerGFormUrl(url: string): Promise<{
   success: boolean;
+  cloudSynced: boolean;
   url: string;
   schema: GFormSchema | null;
   message: string;
@@ -294,6 +312,7 @@ export async function saveServerGFormUrl(url: string): Promise<{
   if (!isValidGFormUrl(clean)) {
     return {
       success: false,
+      cloudSynced: false,
       url: getCustomGFormUrl(),
       schema: getActiveGFormSchema(),
       message: 'Link Google Form tidak valid. Pastikan link diawali https://docs.google.com/forms/... atau https://forms.gle/...',
@@ -311,20 +330,25 @@ export async function saveServerGFormUrl(url: string): Promise<{
 
   triggerAppSync();
 
-  let savedToServer = false;
-  try {
-    const res = await fetch('/api/gform/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ gformUrl: normalized, gformSchema: schema }),
-    });
-    if (res.ok) {
-      await res.json().catch(() => null);
-      savedToServer = true;
-    }
-  } catch {
-    // Ignore static hosting 404
-  }
+  const [cloudRes, savedToServer] = await Promise.all([
+    saveCloudAppSettings({ gformUrl: normalized, gformSchema: schema }),
+    (async () => {
+      try {
+        const res = await fetch('/api/gform/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ gformUrl: normalized, gformSchema: schema }),
+        });
+        if (res.ok) {
+          await res.json().catch(() => null);
+          return true;
+        }
+      } catch {
+        // Ignore static hosting 404
+      }
+      return false;
+    })(),
+  ]);
 
   saveCachedGFormUrl(normalized);
   if (schema) saveCachedGFormSchema(schema);
@@ -335,18 +359,30 @@ export async function saveServerGFormUrl(url: string): Promise<{
     ? ` (${questionCount} soal & struktur field terdeteksi otomatis!)`
     : '';
 
+  if (cloudRes.cloudSynced) {
+    return {
+      success: true,
+      cloudSynced: true,
+      url: normalized,
+      schema,
+      message: `Link Google Form baru berhasil disimpan ke Google Spreadsheet & otomatis sinkron ke seluruh HP/komputer${schemaInfo}`,
+    };
+  }
+
   return {
     success: true,
+    cloudSynced: false,
     url: normalized,
     schema,
     message: savedToServer
-      ? `Link Google Form baru berhasil disimpan ke server aplikasi & langsung diterapkan ke seluruh peserta${schemaInfo}`
-      : `Link Google Form baru berhasil disimpan dan diterapkan${schemaInfo}`,
+      ? `Link Google Form tersimpan di server sementara, namun BELUM berubah di HP/komputer lain atau Vercel${schemaInfo}. Perbarui Kode Apps Script ke v2 (1x saja di bawah) atau klik "Hubungkan Akun Google".`
+      : `Link Google Form hanya tersimpan di browser ini dan BELUM berubah di HP/komputer lain${schemaInfo}. Perbarui Kode Apps Script ke v2 (1x saja di bawah) atau klik "Hubungkan Akun Google".`,
   };
 }
 
 export async function resetServerGFormUrl(): Promise<{
   success: boolean;
+  cloudSynced: boolean;
   url: string;
   schema: GFormSchema | null;
   message: string;
@@ -354,9 +390,12 @@ export async function resetServerGFormUrl(): Promise<{
   const res = await saveServerGFormUrl(DEFAULT_GFORM_VIEW_URL);
   return {
     success: res.success,
+    cloudSynced: res.cloudSynced,
     url: DEFAULT_GFORM_VIEW_URL,
     schema: res.schema,
-    message: 'Link Google Form berhasil dikembalikan ke tautan bawaan sistem untuk seluruh peserta.',
+    message: res.cloudSynced
+      ? 'Link Google Form berhasil dikembalikan ke tautan bawaan sistem untuk seluruh perangkat.'
+      : 'Link Google Form dikembalikan ke bawaan di perangkat ini (perbarui Apps Script v2 / hubungkan Akun Google agar sinkron ke semua perangkat).',
   };
 }
 

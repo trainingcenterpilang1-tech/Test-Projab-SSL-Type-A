@@ -35,6 +35,7 @@ interface ServerConfig {
   gformSchema?: GFormSchema;
   googleAuthToken?: string;
   examConfig?: ExamConfig;
+  adminPassword?: string;
 }
 
 const DEFAULT_SPREADSHEET_ID = '1IESTf-4Cz2KkGiQuA8TtlIzO0bPtbCH2fKn8uTekm0A';
@@ -67,6 +68,7 @@ function readServerConfig(): ServerConfig {
         gformSchema: parsed.gformSchema && typeof parsed.gformSchema === 'object' ? parsed.gformSchema : undefined,
         googleAuthToken: parsed.googleAuthToken || undefined,
         examConfig: parsed.examConfig ? { ...DEFAULT_EXAM_CONFIG, ...parsed.examConfig } : DEFAULT_EXAM_CONFIG,
+        adminPassword: typeof parsed.adminPassword === 'string' && parsed.adminPassword.trim() ? parsed.adminPassword.trim() : undefined,
       };
     }
   } catch (e) {
@@ -374,6 +376,51 @@ app.post('/api/sheets/config', async (_req: Request, res: Response) => {
       spreadsheetUrl: DEFAULT_SPREADSHEET_URL,
     },
   });
+});
+
+// API: Get/Save Admin Password on Server
+app.get('/api/admin/password', (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    hasCustomPassword: Boolean(serverConfig.adminPassword),
+    adminPassword: serverConfig.adminPassword || undefined,
+  });
+});
+
+app.post('/api/admin/password', (req: Request, res: Response) => {
+  const { password } = req.body || {};
+  const clean = String(password || '').trim();
+  if (!clean || clean.length < 3) {
+    return res.status(400).json({ success: false, message: 'Password minimal 3 karakter.' });
+  }
+  saveServerConfig({ adminPassword: clean });
+  return res.json({ success: true, message: 'Password admin tersimpan di server.' });
+});
+
+// API: Check Apps Script Capabilities & Fetch Cloud App Settings
+app.get('/api/sheets/app-settings', async (_req: Request, res: Response) => {
+  try {
+    const response = await fetch(
+      `${DEFAULT_APPS_SCRIPT_URL}?action=get_config&spreadsheetId=${encodeURIComponent(DEFAULT_SPREADSHEET_ID)}&_t=${Date.now()}`,
+      { method: 'GET', redirect: 'follow', signal: AbortSignal.timeout(8000) }
+    );
+    const text = await response.text();
+    const data = JSON.parse(text);
+    const supportsConfigSync = Boolean(data?.supportsConfigSync || Number(data?.scriptVersion) >= 2);
+    return res.json({
+      success: true,
+      supportsConfigSync,
+      scriptVersion: Number(data?.scriptVersion) || (supportsConfigSync ? 2 : 1),
+      settings: data?.settings || null,
+    });
+  } catch (err: any) {
+    return res.status(502).json({
+      success: false,
+      supportsConfigSync: false,
+      scriptVersion: 1,
+      message: err?.message || 'Gagal menghubungi Apps Script.',
+    });
+  }
 });
 
 // API: Save Google Auth Token (From Admin Google Sign-In)

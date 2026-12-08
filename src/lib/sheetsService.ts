@@ -1,4 +1,4 @@
-import { Participant, Question, ExamResult, ExamConfig } from '../types';
+import { Participant, Question, ExamResult, ExamConfig, GFormSchema } from '../types';
 import {
   SPREADSHEET_ID,
   SPREADSHEET_URL,
@@ -65,6 +65,50 @@ export const resetAdminPassword = (): void => {
   } catch {
     // Ignore
   }
+};
+
+export const saveServerAdminPassword = async (newPassword: string): Promise<{
+  success: boolean;
+  cloudSynced: boolean;
+  message: string;
+}> => {
+  const clean = newPassword.trim();
+  if (!clean || clean.length < 3) {
+    return {
+      success: false,
+      cloudSynced: false,
+      message: 'Password minimal harus terdiri dari 3 karakter.',
+    };
+  }
+
+  saveAdminPassword(clean);
+  const syncRes = await saveCloudAppSettings({ adminPassword: clean });
+
+  try {
+    await fetch('/api/admin/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: clean }),
+    });
+  } catch {
+    // Ignore static hosting 404
+  }
+
+  triggerAppSync();
+
+  if (syncRes.cloudSynced) {
+    return {
+      success: true,
+      cloudSynced: true,
+      message: 'Password Administrator berhasil diubah & disinkronkan ke Google Spreadsheet! Perubahan otomatis berlaku di seluruh HP & komputer.',
+    };
+  }
+
+  return {
+    success: true,
+    cloudSynced: false,
+    message: 'Password tersimpan di perangkat ini, namun BELUM tersinkron ke perangkat lain karena Apps Script belum versi terbaru (v2) dan Akun Google belum dihubungkan.',
+  };
 };
 
 export const verifyAdminPassword = (inputPass: string): boolean => {
@@ -415,6 +459,8 @@ export const GOOGLE_APPS_SCRIPT_TEMPLATE = `/**
  */
 
 var TARGET_SPREADSHEET_ID = "${SPREADSHEET_ID}";
+var SCRIPT_PROP_KEY = "PROJAP_SSL_APP_SETTINGS";
+var CONFIG_SHEET_NAME = "Pengaturan_Aplikasi";
 
 function getSpreadsheet(requestedId) {
   try {
@@ -436,11 +482,221 @@ function getSpreadsheet(requestedId) {
   return SpreadsheetApp.getActiveSpreadsheet();
 }
 
+function getStoredSettings(ss) {
+  var settings = {};
+  try {
+    var rawProp = PropertiesService.getScriptProperties().getProperty(SCRIPT_PROP_KEY);
+    if (rawProp) {
+      var parsedProp = JSON.parse(rawProp);
+      if (parsedProp && typeof parsedProp === "object") {
+        settings = parsedProp;
+      }
+    }
+  } catch (err) {}
+
+  try {
+    if (!settings.examConfig && !settings.gformUrl && ss) {
+      var cfgSheet = ss.getSheetByName(CONFIG_SHEET_NAME);
+      if (cfgSheet && cfgSheet.getLastRow() > 1) {
+        var rows = cfgSheet.getRange(2, 1, cfgSheet.getLastRow() - 1, 2).getValues();
+        for (var i = 0; i < rows.length; i++) {
+          var k = String(rows[i][0] || "").trim();
+          var v = String(rows[i][1] || "").trim();
+          if (!k || !v) continue;
+          if (k === "examConfig" || k === "gformSchema") {
+            try { settings[k] = JSON.parse(v); } catch (e) {}
+          } else {
+            settings[k] = v;
+          }
+        }
+      }
+    }
+  } catch (err) {}
+
+  return settings;
+}
+
+function saveStoredSettings(ss, incoming) {
+  var current = getStoredSettings(ss) || {};
+  var merged = {
+    examConfig: incoming.examConfig !== undefined ? incoming.examConfig : current.examConfig,
+    gformUrl: incoming.gformUrl !== undefined ? incoming.gformUrl : current.gformUrl,
+    gformSchema: incoming.gformSchema !== undefined ? incoming.gformSchema : current.gformSchema,
+    adminPassword: incoming.adminPassword !== undefined ? incoming.adminPassword : current.adminPassword,
+    updatedAt: incoming.updatedAt || new Date().toISOString()
+  };
+
+  PropertiesService.getScriptProperties().setProperty(SCRIPT_PROP_KEY, JSON.stringify(merged));
+
+  try {
+    var cfgSheet = ss.getSheetByName(CONFIG_SHEET_NAME);
+    if (!cfgSheet) {
+      cfgSheet = ss.insertSheet(CONFIG_SHEET_NAME);
+    }
+    var nowStr = merged.updatedAt;
+    var rows = [
+      ["Key", "Value", "Updated_At"],
+      ["examConfig", merged.examConfig ? JSON.stringify(merged.examConfig) : "", nowStr],
+      ["gformUrl", merged.gformUrl || "", nowStr],
+      ["gformSchema", merged.gformSchema ? JSON.stringify(merged.gformSchema) : "", nowStr],
+      ["adminPassword", merged.adminPassword || "", nowStr],
+      ["updatedAt", nowStr, nowStr]
+    ];
+    cfgSheet.clearContents();
+    cfgSheet.getRange(1, 1, rows.length, 3).setValues(rows);
+    cfgSheet.getRange(1, 1, 1, 3).setFontWeight("bold").setBackground("#dbeafe");
+  } catch (err) {}
+
+  return merged;
+}
+
 function doPost(e) {
   try {
     var raw = e.postData.contents;
     var data = JSON.parse(raw);
     var ss = getSpreadsheet(data.spreadsheetId);
+
+    // Aksi: Simpan Pengaturan Aplikasi Lintas Perangkat (Exam Config, GForm, Password Admin)
+    if (data.action === "save_config") {
+      var savedSettings = saveStoredSettings(ss, data);
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        supportsConfigSync: true,
+        scriptVersion: 2,
+        spreadsheetId: ss.getId(),
+        settings: savedSettings,
+        message: "Pengaturan aplikasi berhasil disimpan di Google Spreadsheet!"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Aksi: Tambah Soal ke sheet Soal_Test
+    if (data.action === "add_question" && data.question) {
+      var soalSheetAdd = ss.getSheetByName("Soal_Test");
+      if (!soalSheetAdd) {
+        soalSheetAdd = ss.insertSheet("Soal_Test");
+        soalSheetAdd.getRange(1, 1, 1, 10).setValues([["No", "Pertanyaan", "Pilihan_A", "Pilihan_B", "Pilihan_C", "Pilihan_D", "Kunci_Jawaban", "Bobot", "Kategori", "Penjelasan"]]);
+        soalSheetAdd.getRange(1, 1, 1, 10).setFontWeight("bold").setBackground("#dbeafe");
+      }
+      var qAdd = data.question;
+      var nextNo = qAdd.id || Math.max(1, soalSheetAdd.getLastRow());
+      soalSheetAdd.appendRow([
+        nextNo,
+        qAdd.pertanyaan || "",
+        qAdd.pilihanA || "",
+        qAdd.pilihanB || "",
+        qAdd.pilihanC || "-",
+        qAdd.pilihanD || "-",
+        qAdd.kunciJawaban || "A",
+        Number(qAdd.bobot) || 10,
+        qAdd.kategori || "Training Projap SSL",
+        qAdd.penjelasan || ""
+      ]);
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        message: "Soal berhasil ditambahkan ke sheet Soal_Test"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Aksi: Hapus Soal dari sheet Soal_Test
+    if (data.action === "delete_question") {
+      var soalSheetDel = ss.getSheetByName("Soal_Test");
+      if (soalSheetDel && soalSheetDel.getLastRow() > 1) {
+        var qRows = soalSheetDel.getRange(2, 1, soalSheetDel.getLastRow() - 1, 2).getValues();
+        var targetId = data.id !== undefined ? String(data.id).trim() : "";
+        var targetText = data.pertanyaan ? String(data.pertanyaan).trim() : "";
+        for (var qi = qRows.length - 1; qi >= 0; qi--) {
+          var rowId = String(qRows[qi][0] || "").trim();
+          var rowText = String(qRows[qi][1] || "").trim();
+          if ((targetId && rowId === targetId) || (targetText && rowText === targetText)) {
+            soalSheetDel.deleteRow(qi + 2);
+          }
+        }
+        var remainLast = soalSheetDel.getLastRow();
+        if (remainLast > 1) {
+          for (var rn = 2; rn <= remainLast; rn++) {
+            soalSheetDel.getRange(rn, 1).setValue(rn - 1);
+          }
+        }
+      }
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        message: "Soal berhasil dihapus dari sheet Soal_Test"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Aksi: Simpan Seluruh Soal ke sheet Soal_Test
+    if (data.action === "save_all_questions" && Array.isArray(data.questions)) {
+      var soalSheetAll = ss.getSheetByName("Soal_Test");
+      if (!soalSheetAll) {
+        soalSheetAll = ss.insertSheet("Soal_Test");
+      }
+      var allQRows = [["No", "Pertanyaan", "Pilihan_A", "Pilihan_B", "Pilihan_C", "Pilihan_D", "Kunci_Jawaban", "Bobot", "Kategori", "Penjelasan"]];
+      for (var qIdx = 0; qIdx < data.questions.length; qIdx++) {
+        var qItem = data.questions[qIdx];
+        allQRows.push([
+          qIdx + 1,
+          qItem.pertanyaan || "",
+          qItem.pilihanA || "",
+          qItem.pilihanB || "",
+          qItem.pilihanC || "-",
+          qItem.pilihanD || "-",
+          qItem.kunciJawaban || "A",
+          Number(qItem.bobot) || 10,
+          qItem.kategori || "Training Projap SSL",
+          qItem.penjelasan || ""
+        ]);
+      }
+      soalSheetAll.clearContents();
+      soalSheetAll.getRange(1, 1, allQRows.length, 10).setValues(allQRows);
+      soalSheetAll.getRange(1, 1, 1, 10).setFontWeight("bold").setBackground("#dbeafe");
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        message: "Bank soal berhasil diperbarui di Soal_Test"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Aksi: Tambah Peserta ke sheet Data_Peserta
+    if (data.action === "add_participant" && data.participant) {
+      var pSheetAdd = ss.getSheetByName(data.sheetName || "Data_Peserta");
+      if (pSheetAdd) {
+        var pItem = data.participant;
+        var pNik = String(pItem.nik || "").trim();
+        var existingRows = pSheetAdd.getLastRow() > 1 ? pSheetAdd.getRange(2, 1, pSheetAdd.getLastRow() - 1, 1).getValues() : [];
+        var alreadyExists = existingRows.some(function(r) { return String(r[0] || "").trim() === pNik; });
+        if (!alreadyExists && pNik) {
+          pSheetAdd.appendRow([
+            pNik,
+            pItem.nama || "",
+            pItem.kodeToko || "TC",
+            pItem.namaToko || pItem.toko || "Training Center",
+            pItem.nomorWa || "",
+            pItem.emailPintar || "",
+            pItem.passwordPintar || ""
+          ]);
+        }
+      }
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        message: "Peserta berhasil ditambahkan ke Data_Peserta"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Aksi: Hapus Peserta dari sheet Data_Peserta
+    if (data.action === "delete_participant" && data.nik) {
+      var pSheetDel = ss.getSheetByName(data.sheetName || "Data_Peserta");
+      if (pSheetDel && pSheetDel.getLastRow() > 1) {
+        var pVals = pSheetDel.getRange(2, 1, pSheetDel.getLastRow() - 1, 1).getValues();
+        for (var pi = pVals.length - 1; pi >= 0; pi--) {
+          if (String(pVals[pi][0] || "").trim() === String(data.nik).trim()) {
+            pSheetDel.deleteRow(pi + 2);
+          }
+        }
+      }
+      return ContentService.createTextOutput(JSON.stringify({
+        status: "success",
+        message: "Peserta berhasil dihapus dari Data_Peserta"
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
 
     // Aksi: Update NOMOR_WA, EMAIL_PINTAR & PASSWORD_PINTAR pada sheet Data_Peserta
     if (data.action === "update_pintar" && data.nik) {
@@ -766,11 +1022,15 @@ function doGet(e) {
   try {
     var requestedId = (e && e.parameter && e.parameter.spreadsheetId) ? e.parameter.spreadsheetId : null;
     var ss = getSpreadsheet(requestedId);
+    var settings = getStoredSettings(ss);
     return ContentService.createTextOutput(JSON.stringify({
       status: "ok",
-      message: "Webhook Hasil_Jawaban Aktif!",
+      scriptVersion: 2,
+      supportsConfigSync: true,
+      message: "Webhook Hasil_Jawaban & Sinkronisasi Pengaturan Aktif!",
       spreadsheetId: ss.getId(),
-      spreadsheetName: ss.getName()
+      spreadsheetName: ss.getName(),
+      settings: settings
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     return ContentService.createTextOutput(JSON.stringify({ status: "error", message: err.toString() }))
@@ -911,7 +1171,298 @@ export const saveCachedConfig = (config: ExamConfig) => {
   }
 };
 
+export const CONFIG_SHEET_NAME = 'Pengaturan_Aplikasi';
+
+export interface CloudAppSettings {
+  examConfig?: ExamConfig;
+  gformUrl?: string;
+  gformSchema?: GFormSchema | null;
+  adminPassword?: string;
+  updatedAt?: string;
+}
+
+let cachedAppsScriptCap: {
+  checkedAt: number;
+  supportsConfigSync: boolean;
+  scriptVersion: number;
+  settings: CloudAppSettings | null;
+} | null = null;
+let inFlightCapCheck: Promise<{
+  supportsConfigSync: boolean;
+  scriptVersion: number;
+  settings: CloudAppSettings | null;
+}> | null = null;
+
+export const checkAppsScriptCapabilities = async (force: boolean = false): Promise<{
+  supportsConfigSync: boolean;
+  scriptVersion: number;
+  settings: CloudAppSettings | null;
+}> => {
+  const now = Date.now();
+  if (!force && cachedAppsScriptCap && now - cachedAppsScriptCap.checkedAt < 15000) {
+    return {
+      supportsConfigSync: cachedAppsScriptCap.supportsConfigSync,
+      scriptVersion: cachedAppsScriptCap.scriptVersion,
+      settings: cachedAppsScriptCap.settings,
+    };
+  }
+
+  if (!force && inFlightCapCheck) {
+    return inFlightCapCheck;
+  }
+
+  const runCheck = async () => {
+    const scriptUrl = getAppsScriptUrl();
+    const spreadsheetId = getSpreadsheetId();
+    let supportsConfigSync = false;
+    let scriptVersion = 1;
+    let settings: CloudAppSettings | null = null;
+
+    // 1. Direct GET from Apps Script (supports CORS on Google Apps Script web apps)
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      const res = await fetch(`${scriptUrl}?action=get_config&spreadsheetId=${encodeURIComponent(spreadsheetId)}&_t=${Date.now()}`, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && data.status === 'ok') {
+          supportsConfigSync = Boolean(data.supportsConfigSync || Number(data.scriptVersion) >= 2);
+          scriptVersion = Number(data.scriptVersion) || (supportsConfigSync ? 2 : 1);
+          if (data.settings && typeof data.settings === 'object') {
+            settings = data.settings as CloudAppSettings;
+          }
+        }
+      }
+    } catch {
+      // Fallback to local Express proxy if browser network blocks redirect
+      try {
+        const proxyRes = await fetch('/api/sheets/app-settings', { cache: 'no-store' });
+        if (proxyRes.ok) {
+          const data = await proxyRes.json().catch(() => null);
+          if (data && data.success) {
+            supportsConfigSync = Boolean(data.supportsConfigSync);
+            scriptVersion = Number(data.scriptVersion) || (supportsConfigSync ? 2 : 1);
+            if (data.settings && typeof data.settings === 'object') {
+              settings = data.settings as CloudAppSettings;
+            }
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    cachedAppsScriptCap = {
+      checkedAt: Date.now(),
+      supportsConfigSync,
+      scriptVersion,
+      settings,
+    };
+    return { supportsConfigSync, scriptVersion, settings };
+  };
+
+  inFlightCapCheck = runCheck().finally(() => {
+    inFlightCapCheck = null;
+  });
+  return inFlightCapCheck;
+};
+
+const fetchCloudSettingsFromGviz = async (): Promise<CloudAppSettings | null> => {
+  try {
+    const gviz = await fetchPublicGvizData(CONFIG_SHEET_NAME);
+    if (!gviz.success) return null;
+
+    const getCellStr = (cell: any): string => {
+      if (!cell) return '';
+      if (typeof cell.v === 'string') return cell.v.trim();
+      if (cell.v !== null && cell.v !== undefined) return String(cell.v).trim();
+      return '';
+    };
+
+    const colLabels = (gviz.cols || []).map((c: any) => String(c?.label || '').toUpperCase().trim());
+    const hasHeaderInCols = colLabels[0] === 'KEY' && colLabels[1] === 'VALUE';
+    let startIdx = 0;
+
+    if (!hasHeaderInCols) {
+      if (gviz.rows.length === 0) return null;
+      const firstA = getCellStr(gviz.rows[0]?.c?.[0]).toUpperCase();
+      const firstB = getCellStr(gviz.rows[0]?.c?.[1]).toUpperCase();
+      // Guard: GViz falls back to Data_Peserta if Pengaturan_Aplikasi does not exist!
+      if (firstA !== 'KEY' || firstB !== 'VALUE') {
+        return null;
+      }
+      startIdx = 1;
+    }
+
+    const result: CloudAppSettings = {};
+    for (let i = startIdx; i < gviz.rows.length; i++) {
+      const k = getCellStr(gviz.rows[i]?.c?.[0]);
+      const v = getCellStr(gviz.rows[i]?.c?.[1]);
+      if (!k || !v) continue;
+      if (k === 'examConfig') {
+        try { result.examConfig = JSON.parse(v); } catch {}
+      } else if (k === 'gformSchema') {
+        try { result.gformSchema = JSON.parse(v); } catch {}
+      } else if (k === 'gformUrl') {
+        result.gformUrl = v;
+      } else if (k === 'adminPassword') {
+        result.adminPassword = v;
+      } else if (k === 'updatedAt') {
+        result.updatedAt = v;
+      }
+    }
+
+    if (result.examConfig || result.gformUrl || result.adminPassword) {
+      return result;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+};
+
+export const fetchCloudAppSettings = async (force: boolean = false): Promise<CloudAppSettings | null> => {
+  const [cap, gvizCfg] = await Promise.all([
+    checkAppsScriptCapabilities(force).catch(() => ({ supportsConfigSync: false, scriptVersion: 1, settings: null })),
+    fetchCloudSettingsFromGviz().catch(() => null),
+  ]);
+
+  let merged: CloudAppSettings | null = null;
+  const scriptSettings = cap.settings;
+
+  if (scriptSettings && (scriptSettings.examConfig || scriptSettings.gformUrl || scriptSettings.adminPassword)) {
+    merged = { ...scriptSettings };
+  }
+  if (gvizCfg) {
+    const scriptTime = merged?.updatedAt ? new Date(merged.updatedAt).getTime() : 0;
+    const gvizTime = gvizCfg.updatedAt ? new Date(gvizCfg.updatedAt).getTime() : 0;
+    if (!merged || gvizTime > scriptTime) {
+      merged = { ...merged, ...gvizCfg };
+    } else {
+      merged = { ...gvizCfg, ...merged };
+    }
+  }
+
+  if (merged?.examConfig) {
+    const isRandom = Boolean(merged.examConfig.isRandomizeQuestions ?? merged.examConfig.acakSoal ?? false);
+    merged.examConfig = {
+      ...DEFAULT_EXAM_CONFIG,
+      ...merged.examConfig,
+      acakSoal: isRandom,
+      isRandomizeQuestions: isRandom,
+    };
+    saveCachedConfig(merged.examConfig);
+  }
+
+  if (merged?.adminPassword && merged.adminPassword.trim().length >= 3) {
+    saveAdminPassword(merged.adminPassword.trim());
+  }
+
+  return merged;
+};
+
+export const saveCloudAppSettings = async (partial: CloudAppSettings): Promise<{
+  cloudSynced: boolean;
+  method: 'apps_script' | 'oauth' | 'local_only';
+  message: string;
+}> => {
+  const nowIso = new Date().toISOString();
+  const existing = await fetchCloudAppSettings(true).catch(() => null);
+  const mergedPayload: CloudAppSettings = {
+    examConfig: partial.examConfig ?? existing?.examConfig ?? getCachedConfig(),
+    gformUrl: partial.gformUrl ?? existing?.gformUrl,
+    gformSchema: partial.gformSchema !== undefined ? partial.gformSchema : existing?.gformSchema,
+    adminPassword: partial.adminPassword ?? existing?.adminPassword ?? getAdminPassword(),
+    updatedAt: nowIso,
+  };
+
+  const scriptUrl = getAppsScriptUrl();
+  const spreadsheetId = getSpreadsheetId();
+  let cloudSynced = false;
+  let method: 'apps_script' | 'oauth' | 'local_only' = 'local_only';
+
+  // 1. Apps Script v2 (works across ALL devices, phones, Vercel, no Google login needed!)
+  const cap = await checkAppsScriptCapabilities(true).catch(() => ({ supportsConfigSync: false, scriptVersion: 1, settings: null }));
+  if (cap.supportsConfigSync && scriptUrl) {
+    try {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'save_config',
+          spreadsheetId,
+          ...mergedPayload,
+        }),
+      });
+      cachedAppsScriptCap = {
+        checkedAt: Date.now(),
+        supportsConfigSync: true,
+        scriptVersion: cap.scriptVersion,
+        settings: mergedPayload,
+      };
+      cloudSynced = true;
+      method = 'apps_script';
+    } catch (err) {
+      console.warn('[CloudConfig] Apps Script save_config failed:', err);
+    }
+  }
+
+  // 2. Also write to Google Spreadsheet sheet Pengaturan_Aplikasi via OAuth if connected
+  const token = await getAccessToken();
+  if (token) {
+    try {
+      await ensureSheetExists(CONFIG_SHEET_NAME);
+      const rows = [
+        ['Key', 'Value', 'Updated_At'],
+        ['examConfig', mergedPayload.examConfig ? JSON.stringify(mergedPayload.examConfig) : '', nowIso],
+        ['gformUrl', mergedPayload.gformUrl || '', nowIso],
+        ['gformSchema', mergedPayload.gformSchema ? JSON.stringify(mergedPayload.gformSchema) : '', nowIso],
+        ['adminPassword', mergedPayload.adminPassword || '', nowIso],
+        ['updatedAt', nowIso, nowIso],
+      ];
+      await fetchWithAuth(`${getBaseUrl()}/values/${encodeURIComponent(CONFIG_SHEET_NAME)}!A1:C6?valueInputOption=USER_ENTERED`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          range: `${CONFIG_SHEET_NAME}!A1:C6`,
+          majorDimension: 'ROWS',
+          values: rows,
+        }),
+      });
+      cloudSynced = true;
+      if (method === 'local_only') method = 'oauth';
+    } catch (err) {
+      console.warn('[CloudConfig] Sheets API OAuth save failed:', err);
+    }
+  }
+
+  return {
+    cloudSynced,
+    method,
+    message: cloudSynced
+      ? 'Pengaturan berhasil disimpan ke Google Spreadsheet & otomatis sinkron ke seluruh HP/komputer!'
+      : 'Pengaturan tersimpan di perangkat ini, namun BELUM sinkron ke perangkat lain karena Apps Script belum versi terbaru (v2) dan Akun Google belum dihubungkan.',
+  };
+};
+
 export const fetchServerExamConfig = async (): Promise<ExamConfig | null> => {
+  // 1. Prioritize cross-device Google Spreadsheet / Apps Script v2 settings
+  try {
+    const cloud = await fetchCloudAppSettings();
+    if (cloud?.examConfig) {
+      saveCachedConfig(cloud.examConfig);
+      return cloud.examConfig;
+    }
+  } catch {
+    // Continue to local Express fallback
+  }
+
+  // 2. Fallback to AI Studio local Express server config
   try {
     const res = await fetch('/api/exam/config', { cache: 'no-store' });
     if (res.ok) {
@@ -930,12 +1481,10 @@ export const fetchServerExamConfig = async (): Promise<ExamConfig | null> => {
 
 export const saveServerExamConfig = async (config: ExamConfig): Promise<{
   success: boolean;
+  cloudSynced: boolean;
   message: string;
   config: ExamConfig;
 }> => {
-  saveCachedConfig(config);
-  triggerAppSync();
-
   const isRandom = Boolean(config.isRandomizeQuestions ?? config.acakSoal ?? false);
   const cleanConfig: ExamConfig = {
     durasiMenit: Math.max(1, Number(config.durasiMenit) || 15),
@@ -947,34 +1496,43 @@ export const saveServerExamConfig = async (config: ExamConfig): Promise<{
     isExamOpen: config.isExamOpen !== undefined ? Boolean(config.isExamOpen) : true,
   };
 
-  try {
-    const res = await fetch('/api/exam/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ config: cleanConfig }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.success && data.config) {
-        saveCachedConfig(data.config);
-        triggerAppSync();
-        return {
-          success: true,
-          message: 'Pengaturan ujian berhasil disimpan di server aplikasi & diterapkan ke seluruh peserta!',
-          config: data.config,
-        };
+  saveCachedConfig(cleanConfig);
+  triggerAppSync();
+
+  const [cloudRes, serverSaved] = await Promise.all([
+    saveCloudAppSettings({ examConfig: cleanConfig }),
+    (async () => {
+      try {
+        const res = await fetch('/api/exam/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ config: cleanConfig }),
+        });
+        return res.ok;
+      } catch {
+        return false;
       }
-    }
-  } catch (err: any) {
-    console.warn('[Config] Local server save notice:', err);
-  }
+    })(),
+  ]);
 
   saveCachedConfig(cleanConfig);
   triggerAppSync();
 
+  if (cloudRes.cloudSynced) {
+    return {
+      success: true,
+      cloudSynced: true,
+      message: 'Pengaturan Ujian berhasil disimpan ke Google Spreadsheet! Seluruh HP, komputer, dan Vercel otomatis memakai durasi, KKM & status terbaru ini.',
+      config: cleanConfig,
+    };
+  }
+
   return {
     success: true,
-    message: 'Pengaturan ujian berhasil disimpan dan diterapkan ke seluruh peserta!',
+    cloudSynced: false,
+    message: serverSaved
+      ? 'Pengaturan tersimpan di server sementara perangkat ini, tetapi BELUM berubah di HP/komputer lain atau Vercel. Perbarui Kode Apps Script ke v2 (1x saja di tab Status Google Spreadsheet) atau klik "Hubungkan Akun Google" agar sinkron ke semua perangkat.'
+      : 'Pengaturan hanya tersimpan di browser ini dan BELUM berubah di HP/komputer lain. Perbarui Kode Apps Script ke v2 (1x saja di tab Status Google Spreadsheet) atau klik "Hubungkan Akun Google" agar sinkron ke semua perangkat.',
     config: cleanConfig,
   };
 };
@@ -1565,28 +2123,73 @@ export async function addLoginAccountToSheet(p: { nik: string; nama: string; pas
 
 // Append new participant to Data_Peserta in Google Sheets
 export async function addParticipantToSheet(p: Participant): Promise<boolean> {
+  const scriptUrl = getAppsScriptUrl();
+  const spreadsheetId = getSpreadsheetId();
+  let saved = false;
+
   try {
-    // 1. Append to Data_Peserta: NIK, NAMA, Jabatan, Kode Toko
-    const pesertaBody = {
-      values: [[p.nik, p.nama, p.jabatan || 'Store Crew', p.toko || 'TOWJ']],
-    };
-    await fetchWithAuth(`${getBaseUrl()}/values/Data_Peserta!A:D:append?valueInputOption=USER_ENTERED`, {
-      method: 'POST',
-      body: JSON.stringify(pesertaBody),
-    }).catch(() => null);
+    const cap = await checkAppsScriptCapabilities();
+    if (cap.supportsConfigSync && scriptUrl) {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'add_participant',
+          spreadsheetId,
+          sheetName: DATA_PESERTA_SHEET_NAME,
+          participant: p,
+        }),
+      });
+      saved = true;
+    }
+  } catch {}
 
-    // 2. Also append to Data_Login: NIK, NAMA, Password
-    await addLoginAccountToSheet({
-      nik: p.nik,
-      nama: p.nama,
-      password: p.password || '123',
-    });
-
-    return true;
+  try {
+    const token = await getAccessToken();
+    if (token) {
+      const pesertaBody = {
+        values: [[p.nik, p.nama, p.kodeToko || 'TC', p.namaToko || p.toko || 'Training Center', p.nomorWa || '', p.emailPintar || '', p.passwordPintar || '']],
+      };
+      await fetchWithAuth(`${getBaseUrl()}/values/${encodeURIComponent(DATA_PESERTA_SHEET_NAME)}!A:G:append?valueInputOption=USER_ENTERED`, {
+        method: 'POST',
+        body: JSON.stringify(pesertaBody),
+      }).catch(() => null);
+      saved = true;
+    }
   } catch (err) {
     console.warn('Could not append participant to Google Sheets:', err);
-    return false;
   }
+
+  return saved;
+}
+
+export async function deleteParticipantFromSheet(nik: string): Promise<boolean> {
+  const cleanNik = nik.trim();
+  if (!cleanNik) return false;
+  const scriptUrl = getAppsScriptUrl();
+  const spreadsheetId = getSpreadsheetId();
+  let deleted = false;
+
+  try {
+    const cap = await checkAppsScriptCapabilities();
+    if (cap.supportsConfigSync && scriptUrl) {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'delete_participant',
+          spreadsheetId,
+          sheetName: DATA_PESERTA_SHEET_NAME,
+          nik: cleanNik,
+        }),
+      });
+      deleted = true;
+    }
+  } catch {}
+
+  return deleted;
 }
 
 // Fetch all participants (merging Data_Peserta and Data_Login)
@@ -2618,42 +3221,64 @@ export async function deleteSingleResultFromSheet(
 // Save complete questions list to Google Sheet (sync after delete/reorder)
 export async function saveAllQuestionsToSheet(updatedQuestions: Question[]): Promise<boolean> {
   saveCachedQuestions(updatedQuestions);
+  const scriptUrl = getAppsScriptUrl();
+  const spreadsheetId = getSpreadsheetId();
+  let saved = false;
 
   try {
-    await ensureSheetExists('Soal_Test');
-    const soalHeaders = ['No', 'Pertanyaan', 'Pilihan_A', 'Pilihan_B', 'Pilihan_C', 'Pilihan_D', 'Kunci_Jawaban', 'Bobot', 'Kategori', 'Penjelasan'];
-    const soalRows = updatedQuestions.map((q, idx) => [
-      idx + 1,
-      q.pertanyaan,
-      q.pilihanA,
-      q.pilihanB,
-      q.pilihanC,
-      q.pilihanD,
-      q.kunciJawaban,
-      q.bobot || 10,
-      q.kategori || 'Training Projap SSL',
-      q.penjelasan || '',
-    ]);
+    const cap = await checkAppsScriptCapabilities();
+    if (cap.supportsConfigSync && scriptUrl) {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'save_all_questions',
+          spreadsheetId,
+          questions: updatedQuestions,
+        }),
+      });
+      saved = true;
+    }
+  } catch {}
 
-    // Clear and rewrite Soal_Test range
-    await fetchWithAuth(`${getBaseUrl()}/values/Soal_Test!A1:J100:clear`, {
-      method: 'POST',
-    }).catch(() => null);
+  try {
+    const token = await getAccessToken();
+    if (token) {
+      await ensureSheetExists('Soal_Test');
+      const soalHeaders = ['No', 'Pertanyaan', 'Pilihan_A', 'Pilihan_B', 'Pilihan_C', 'Pilihan_D', 'Kunci_Jawaban', 'Bobot', 'Kategori', 'Penjelasan'];
+      const soalRows = updatedQuestions.map((q, idx) => [
+        idx + 1,
+        q.pertanyaan,
+        q.pilihanA,
+        q.pilihanB,
+        q.pilihanC,
+        q.pilihanD,
+        q.kunciJawaban,
+        q.bobot || 10,
+        q.kategori || 'Training Projap SSL',
+        q.penjelasan || '',
+      ]);
 
-    await fetchWithAuth(`${getBaseUrl()}/values/Soal_Test!A1:J${soalRows.length + 1}?valueInputOption=USER_ENTERED`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        range: `Soal_Test!A1:J${soalRows.length + 1}`,
-        majorDimension: 'ROWS',
-        values: [soalHeaders, ...soalRows],
-      }),
-    });
+      await fetchWithAuth(`${getBaseUrl()}/values/Soal_Test!A1:J100:clear`, {
+        method: 'POST',
+      }).catch(() => null);
 
-    return true;
+      await fetchWithAuth(`${getBaseUrl()}/values/Soal_Test!A1:J${soalRows.length + 1}?valueInputOption=USER_ENTERED`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          range: `Soal_Test!A1:J${soalRows.length + 1}`,
+          majorDimension: 'ROWS',
+          values: [soalHeaders, ...soalRows],
+        }),
+      });
+      saved = true;
+    }
   } catch (err) {
     console.warn('Could not rewrite Soal_Test in Google Sheets (saved to local cache):', err);
-    return false;
   }
+
+  return saved;
 }
 
 // Add question to sheet
@@ -2661,40 +3286,86 @@ export async function addQuestionToSheet(question: Question): Promise<boolean> {
   const currentQuestions = getCachedQuestions();
   const updated = [...currentQuestions, question];
   saveCachedQuestions(updated);
+  const scriptUrl = getAppsScriptUrl();
+  const spreadsheetId = getSpreadsheetId();
+  let saved = false;
 
   try {
-    await ensureSheetExists('Soal_Test');
-    const row = [
-      question.id,
-      question.pertanyaan,
-      question.pilihanA,
-      question.pilihanB,
-      question.pilihanC,
-      question.pilihanD,
-      question.kunciJawaban,
-      question.bobot || 10,
-      question.kategori || 'Training Projap SSL',
-      question.penjelasan || '',
-    ];
+    const cap = await checkAppsScriptCapabilities();
+    if (cap.supportsConfigSync && scriptUrl) {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'add_question',
+          spreadsheetId,
+          question,
+        }),
+      });
+      saved = true;
+    }
+  } catch {}
 
-    await fetchWithAuth(`${getBaseUrl()}/values/Soal_Test!A1:append?valueInputOption=USER_ENTERED`, {
-      method: 'POST',
-      body: JSON.stringify({
-        range: 'Soal_Test!A1',
-        majorDimension: 'ROWS',
-        values: [row],
-      }),
-    });
-    return true;
+  try {
+    const token = await getAccessToken();
+    if (token) {
+      await ensureSheetExists('Soal_Test');
+      const row = [
+        question.id,
+        question.pertanyaan,
+        question.pilihanA,
+        question.pilihanB,
+        question.pilihanC,
+        question.pilihanD,
+        question.kunciJawaban,
+        question.bobot || 10,
+        question.kategori || 'Training Projap SSL',
+        question.penjelasan || '',
+      ];
+
+      await fetchWithAuth(`${getBaseUrl()}/values/Soal_Test!A1:append?valueInputOption=USER_ENTERED`, {
+        method: 'POST',
+        body: JSON.stringify({
+          range: 'Soal_Test!A1',
+          majorDimension: 'ROWS',
+          values: [row],
+        }),
+      });
+      saved = true;
+    }
   } catch (err) {
     console.warn('Failed to append question to sheet:', err);
-    return false;
   }
+
+  return saved;
 }
 
 // Delete question helper
 export async function deleteQuestionFromSheet(id: number, currentQuestions: Question[]): Promise<Question[]> {
+  const target = currentQuestions.find((q) => q.id === id);
   const updated = currentQuestions.filter((q) => q.id !== id);
+  const scriptUrl = getAppsScriptUrl();
+  const spreadsheetId = getSpreadsheetId();
+
+  saveCachedQuestions(updated);
+  try {
+    const cap = await checkAppsScriptCapabilities();
+    if (cap.supportsConfigSync && scriptUrl) {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'delete_question',
+          spreadsheetId,
+          id,
+          pertanyaan: target?.pertanyaan || '',
+        }),
+      });
+    }
+  } catch {}
+
   await saveAllQuestionsToSheet(updated);
   return updated;
 }

@@ -21,6 +21,7 @@ import { Participant, ExamResult, SheetSyncStatus } from '../types';
 import {
   addLoginAccountToSheet,
   addParticipantToSheet,
+  deleteParticipantFromSheet,
   saveCachedDataLogin,
   saveCachedParticipants,
   getSpreadsheetUrl,
@@ -115,14 +116,14 @@ export const ParticipantManagement: React.FC<ParticipantManagementProps> = ({
     saveCachedParticipants(updatedList);
     saveCachedDataLogin(updatedList);
 
-    // Sync to Google Sheet if connected
+    // Sync to Google Sheet via Apps Script v2 or OAuth
+    await addParticipantToSheet(newP);
     if (syncStatus.isConnected) {
       await addLoginAccountToSheet({
         nik: cleanNik,
         nama: cleanNama,
         password: cleanPass,
       });
-      await addParticipantToSheet(newP);
     }
 
     setIsSaving(false);
@@ -511,10 +512,12 @@ export const ParticipantManagement: React.FC<ParticipantManagementProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  const updated = participants.filter((p) => p.nik !== deletingParticipant.nik);
+                  const targetNik = deletingParticipant.nik;
+                  const updated = participants.filter((p) => p.nik !== targetNik);
                   onUpdateParticipants(updated);
                   saveCachedParticipants(updated);
                   saveCachedDataLogin(updated);
+                  deleteParticipantFromSheet(targetNik);
                   setDeletingParticipant(null);
                 }}
                 className="flex-1 py-2 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"

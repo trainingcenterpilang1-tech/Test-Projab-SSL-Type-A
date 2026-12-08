@@ -30,6 +30,8 @@ import {
   saveCachedResults,
   saveCachedConfig,
   fetchServerExamConfig,
+  fetchCloudAppSettings,
+  saveAdminPassword,
   clearCachedResults,
   clearAllResultsFromSheet,
   deleteSingleResultFromSheet,
@@ -90,14 +92,26 @@ export default function App() {
       // Ensure active permanent Spreadsheet ID & Apps Script URL are synchronized from server config
       await syncServerSpreadsheetConfig();
 
-      // Sync live exam config, GForm URL/Schema & participants from Server & Google Sheets
-      const [serverCfg, serverGFormCfg, fetchedPeserta, fetchedQuestions, fetchedResults] = await Promise.all([
+      // Sync live exam config, GForm URL/Schema, adminPassword & participants from Cloud/Spreadsheet & Google Sheets
+      const [cloudCfg, serverCfg, serverGFormCfg, fetchedPeserta, fetchedQuestions, fetchedResults] = await Promise.all([
+        fetchCloudAppSettings(),
         fetchServerExamConfig(),
         fetchServerGFormConfig(),
         fetchDataPesertaFromSheet(),
         fetchQuestionsFromSheet(),
         fetchResultsFromSheet(),
       ]);
+
+      if (cloudCfg?.adminPassword && cloudCfg.adminPassword.trim().length >= 3) {
+        saveAdminPassword(cloudCfg.adminPassword.trim());
+      } else {
+        fetch('/api/admin/password', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d?.adminPassword) saveAdminPassword(d.adminPassword);
+          })
+          .catch(() => {});
+      }
 
       if (serverCfg) {
         setConfig(serverCfg);
