@@ -536,9 +536,49 @@ app.post('/api/sheets/peserta/update-pintar', async (req: Request, res: Response
   let method = 'backup_only';
   let detailError = '';
 
-  // 1. Try Google Sheets API v4 if OAuth token is available
+  // 1. Try Apps Script Web App first (works for all devices/emails without OAuth permissions)
+  const targetScriptUrl = resolveScriptUrl();
+  if (targetScriptUrl) {
+    try {
+      const response = await fetch(targetScriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({
+          action: 'update_pintar',
+          spreadsheetId: targetSpreadsheetId,
+          sheetName: DATA_PESERTA_SHEET_NAME,
+          nik: cleanNik,
+          nomorWa: cleanWa,
+          emailPintar: cleanEmail,
+          passwordPintar: cleanPass,
+        }),
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12000),
+      });
+
+      if (response.ok) {
+        const text = await response.text();
+        try {
+          const json = JSON.parse(text);
+          if (json.status === 'success') {
+            updatedInSheet = true;
+            method = 'apps_script';
+            detailError = '';
+          } else if (json.message) {
+            detailError = json.message;
+          }
+        } catch {
+          // Non-JSON response
+        }
+      }
+    } catch (err: any) {
+      detailError = err.message || 'Gagal menghubungi Apps Script';
+    }
+  }
+
+  // 2. Fallback to Google Sheets API v4 if OAuth token is available
   const authToken = token || serverConfig.googleAuthToken;
-  if (authToken) {
+  if (!updatedInSheet && authToken) {
     try {
       const readUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(targetSpreadsheetId)}/values/${encodeURIComponent(DATA_PESERTA_SHEET_NAME)}!A1:Z5000`;
       const readRes = await fetch(readUrl, {
@@ -609,6 +649,7 @@ app.post('/api/sheets/peserta/update-pintar', async (req: Request, res: Response
             if (updateRes.ok) {
               updatedInSheet = true;
               method = 'google_sheets_api';
+              detailError = '';
             } else {
               const errJson = await updateRes.json().catch(() => ({}));
               detailError = errJson?.error?.message || `HTTP ${updateRes.status}`;
@@ -619,48 +660,8 @@ app.post('/api/sheets/peserta/update-pintar', async (req: Request, res: Response
         }
       }
     } catch (err: any) {
-      detailError = err.message || 'Gagal update via Google Sheets API';
+      if (!detailError) detailError = err.message || 'Gagal update via Google Sheets API';
       console.warn('[Server] Sheets API update-pintar error:', err);
-    }
-  }
-
-  // 2. Try Apps Script Web App if not yet updated via Sheets API
-  const targetScriptUrl = resolveScriptUrl();
-  if (!updatedInSheet && targetScriptUrl) {
-    try {
-      const response = await fetch(targetScriptUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({
-          action: 'update_pintar',
-          spreadsheetId: targetSpreadsheetId,
-          sheetName: DATA_PESERTA_SHEET_NAME,
-          nik: cleanNik,
-          nomorWa: cleanWa,
-          emailPintar: cleanEmail,
-          passwordPintar: cleanPass,
-        }),
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12000),
-      });
-
-      if (response.ok) {
-        const text = await response.text();
-        try {
-          const json = JSON.parse(text);
-          if (json.status === 'success') {
-            updatedInSheet = true;
-            method = 'apps_script';
-            detailError = '';
-          } else if (json.message) {
-            detailError = json.message;
-          }
-        } catch {
-          // Non-JSON response
-        }
-      }
-    } catch (err: any) {
-      if (!detailError) detailError = err.message || 'Gagal menghubungi Apps Script';
     }
   }
 

@@ -1532,6 +1532,8 @@ export async function savePintarCredentialsToSheet(params: {
           passwordPintar: cleanPass,
         }),
       });
+      updatedInSheet = true;
+      statusMessage = 'Nomor WA, Email PINTAR & Password PINTAR berhasil dikirim ke sheet Data_Peserta!';
     } catch {}
   }
 
@@ -2076,21 +2078,24 @@ export async function submitResultToSheet(result: ExamResult): Promise<SubmitRes
       body: JSON.stringify({ result, scriptUrl, spreadsheetId, token: token || undefined }),
     });
     if (serverRes.ok) {
-      serverReached = true;
       const data = await serverRes.json();
       if (data.deliveredToSheet) {
+        serverReached = true;
         delivered = true;
         method = data.deliveryMethod === 'google_sheets_api' ? 'oauth' : 'apps_script';
         statusMessage = 'Hasil ujian berhasil disimpan langsung ke Google Spreadsheet!';
-      } else if (data.deliveryError) {
-        statusMessage = `Hasil ujian tersimpan di sistem CBT (${data.deliveryError}).`;
+      } else if (data.deliveryMethod !== 'backup_only') {
+        serverReached = true;
+        if (data.deliveryError) {
+          statusMessage = `Hasil ujian tersimpan di sistem CBT (${data.deliveryError}).`;
+        }
       }
     }
   } catch (err) {
     // Server proxy route not reachable, fall through to client direct
   }
 
-  // 3. Client direct Google Apps Script Web App fallback (only if server proxy was unreachable)
+  // 3. Client direct Google Apps Script Web App fallback (if server proxy was unreachable or timed out)
   if (!delivered && !serverReached && scriptUrl) {
     try {
       await fetch(scriptUrl, {
@@ -2201,19 +2206,23 @@ export async function pushAllResultsToSheet(resultsToPush: ExamResult[]): Promis
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ results: resultsToPush, scriptUrl, spreadsheetId, token: token || undefined }),
     });
-    serverReached = true;
-    const data = await serverRes.json().catch(() => ({}));
-    if (serverRes.ok && data.success) {
-      const marked = getCachedResults().map((r) => ({ ...r, syncedToSheet: true }));
-      saveCachedResults(marked);
-      triggerAppSync();
-      return {
-        success: true,
-        deliveredCount: resultsToPush.length,
-        message: data.message || `Berhasil mengirim ${resultsToPush.length} hasil ujian ke sheet Hasil_Jawaban!`,
-      };
-    } else if (data?.message) {
-      serverErrorMsg = data.message;
+    if (serverRes.status !== 404 && serverRes.status !== 405) {
+      const data = await serverRes.json().catch(() => null);
+      if (data && typeof data === 'object') {
+        serverReached = true;
+        if (serverRes.ok && data.success) {
+          const marked = getCachedResults().map((r) => ({ ...r, syncedToSheet: true }));
+          saveCachedResults(marked);
+          triggerAppSync();
+          return {
+            success: true,
+            deliveredCount: resultsToPush.length,
+            message: data.message || `Berhasil mengirim ${resultsToPush.length} hasil ujian ke sheet Hasil_Jawaban!`,
+          };
+        } else if (data.message) {
+          serverErrorMsg = data.message;
+        }
+      }
     }
   } catch {
     serverReached = false;
@@ -2308,32 +2317,40 @@ export async function setupHasilJawabanHeader(): Promise<{ success: boolean; mes
   const token = await getAccessToken();
 
   // 1. Try server proxy first
+  let serverHandled = false;
   try {
     const res = await fetch('/api/sheets/init-header', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scriptUrl, spreadsheetId }),
     });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok && data.success) {
-      return { success: true, message: data.message || 'Header kolom Hasil_Jawaban (A1:AQ1 - Soal 1 s/d 30) berhasil diperbarui di Google Spreadsheet!' };
-    }
-    if (!res.ok && data?.message && !token) {
-      return { success: false, message: data.message };
+    if (res.status !== 404 && res.status !== 405) {
+      const data = await res.json().catch(() => null);
+      if (data && typeof data === 'object') {
+        serverHandled = true;
+        if (res.ok && data.success) {
+          return { success: true, message: data.message || 'Header kolom Hasil_Jawaban (A1:AQ1 - Soal 1 s/d 30) berhasil diperbarui di Google Spreadsheet!' };
+        }
+        if (!res.ok && data.message && !token) {
+          return { success: false, message: data.message };
+        }
+      }
     }
   } catch {
-    if (scriptUrl) {
-      try {
-        await fetch(scriptUrl, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'init_header', spreadsheetId }),
-        });
-        return { success: true, message: 'Header kolom Hasil_Jawaban (A1:AQ1 - Soal 1 s/d 30) berhasil disiapkan di Google Spreadsheet!' };
-      } catch (e: any) {
-        console.warn('Apps script init header error:', e);
-      }
+    // Fall through to client direct
+  }
+
+  if (!serverHandled && scriptUrl) {
+    try {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ action: 'init_header', spreadsheetId }),
+      });
+      return { success: true, message: 'Header kolom Hasil_Jawaban (A1:AQ1 - Soal 1 s/d 30) berhasil disiapkan di Google Spreadsheet!' };
+    } catch (e: any) {
+      console.warn('Apps script init header error:', e);
     }
   }
 
@@ -2376,18 +2393,22 @@ export async function testAppsScriptConnection(url: string): Promise<{ success: 
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ scriptUrl: cleanUrl, spreadsheetId }),
     });
-    const serverData = await serverRes.json();
-    if (serverRes.ok && serverData.success) {
-      saveAppsScriptUrl(cleanUrl);
-      return {
-        success: true,
-        message: serverData.message || 'Koneksi ke Google Apps Script Web App berhasil terverifikasi! Webhook siap digunakan.',
-      };
-    } else if (serverData.message) {
-      return {
-        success: false,
-        message: serverData.message,
-      };
+    if (serverRes.status !== 404 && serverRes.status !== 405) {
+      const serverData = await serverRes.json().catch(() => null);
+      if (serverData && typeof serverData === 'object') {
+        if (serverRes.ok && serverData.success) {
+          saveAppsScriptUrl(cleanUrl);
+          return {
+            success: true,
+            message: serverData.message || 'Koneksi ke Google Apps Script Web App berhasil terverifikasi! Webhook siap digunakan.',
+          };
+        } else if (serverData.message) {
+          return {
+            success: false,
+            message: serverData.message,
+          };
+        }
+      }
     }
   } catch {
     // Continue to client direct fallback
