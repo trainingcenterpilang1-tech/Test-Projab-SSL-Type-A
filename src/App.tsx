@@ -365,13 +365,11 @@ export default function App() {
     });
     if (result.isAutoSubmittedCheating) {
       showToast(
-        `Ujian dihentikan otomatis oleh Sistem Anti-Kecurangan! Nilai Anda: ${result.skor}`,
+        'Ujian dihentikan dan jawaban dikirim otomatis oleh Sistem Anti-Kecurangan.',
         'error'
       );
-    } else if (deliveredToSheet) {
-      showToast('Jawaban Anda berhasil masuk ke sheet Hasil_Jawaban Google Spreadsheet!', 'success');
     } else {
-      showToast(`Jawaban Anda berhasil disimpan! Skor: ${result.skor}`, 'success');
+      showToast('Pengerjaan ujian Anda sudah berhasil dikirim!', 'success');
     }
   };
 

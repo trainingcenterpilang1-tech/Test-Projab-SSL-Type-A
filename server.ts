@@ -138,6 +138,27 @@ function resolveScriptUrl(_url?: string): string {
   return DEFAULT_APPS_SCRIPT_URL;
 }
 
+function formatServerWibDateTime(date: Date = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+    const hour = get('hour') === '24' ? '00' : get('hour');
+    return `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')}:${get('second')}`;
+  } catch {
+    const wib = new Date(date.getTime() + 7 * 60 * 60 * 1000);
+    return wib.toISOString().replace('T', ' ').substring(0, 19);
+  }
+}
+
 // Helper: Format one result row for Google Sheets API (matches Hasil_Jawaban headers)
 function formatExamRow(result: any): any[] {
   const currentKode = result.kodeToko || 'TC';
@@ -149,7 +170,7 @@ function formatExamRow(result: any): any[] {
     questionAnswers.push(ansMap[q] || ansMap[String(q)] || '-');
   }
   return [
-    result.timestamp || new Date().toLocaleString('id-ID'),
+    result.timestamp || formatServerWibDateTime(),
     result.nik,
     result.nama,
     currentKode,
@@ -518,7 +539,10 @@ app.get('/api/sheets/peserta', async (req: Request, res: Response) => {
     const kodeTokoIdx = findOptionalCol(['KODE_TOKO', 'KODETOKO', 'KD_TOKO'], 2);
     const namaTokoIdx = findOptionalCol(['NAMA_TOKO', 'NAMATOKO', 'TOKO'], 3);
     const jabatanIdx = findOptionalCol(['JABATAN', 'POSISI', 'ROLE'], -1);
-    const passwordIdx = findOptionalCol(['PASSWORD', 'KATA_SANDI'], -1);
+    const detectedPasswordIdx = headerNames.findIndex((h: string) =>
+      ['PASSWORD', 'PASSWORD_LOGIN', 'KATA_SANDI', 'PIN', 'PASS'].includes(h)
+    );
+    const passwordIdx = detectedPasswordIdx !== -1 ? detectedPasswordIdx : 7;
     const waIdx = findOptionalCol(['NOMOR_WA', 'NO_WA', 'WA', 'NOMORWA', 'NO_HP', 'HP', 'WHATSAPP'], 4);
     const emailIdx = findOptionalCol(['EMAIL_PINTAR', 'EMAILPINTAR', 'EMAIL'], 5);
     const passIdx = findOptionalCol(['PASSWORD_PINTAR', 'PASSWORDPINTAR'], 6);
@@ -537,7 +561,7 @@ app.get('/api/sheets/peserta', async (req: Request, res: Response) => {
       const kodeToko = kodeTokoIdx !== -1 ? getCellStr(c[kodeTokoIdx]) : '';
       const namaToko = namaTokoIdx !== -1 ? getCellStr(c[namaTokoIdx]) : '';
       const jabatan = jabatanIdx !== -1 ? getCellStr(c[jabatanIdx]) : '';
-      const password = passwordIdx !== -1 ? getCellStr(c[passwordIdx]) : '';
+      const password = getCellStr(c[passwordIdx]);
       const nomorWa = waIdx !== -1 ? getCellStr(c[waIdx]) : '';
       const sheetEmail = emailIdx !== -1 ? getCellStr(c[emailIdx]) : '';
       const sheetPass = passIdx !== -1 ? getCellStr(c[passIdx]) : '';

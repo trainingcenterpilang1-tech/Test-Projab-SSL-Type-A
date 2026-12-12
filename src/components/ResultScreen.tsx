@@ -1,15 +1,12 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import {
   CheckCircle2,
   Clock,
   Calendar,
-  Check,
-  Sparkles,
   Building2,
   User,
   ShieldAlert,
 } from 'lucide-react';
-import confetti from 'canvas-confetti';
 import { ExamResult, Question, ExamConfig, GFormSchema } from '../types';
 
 interface ResultScreenProps {
@@ -26,27 +23,8 @@ interface ResultScreenProps {
 
 export const ResultScreen: React.FC<ResultScreenProps> = ({
   result,
-  config,
   onBackToLogin,
 }) => {
-  const isPassed = result.skor >= config.passingGrade;
-
-  useEffect(() => {
-    if (isPassed) {
-      // Fire celebratory confetti!
-      try {
-        confetti({
-          particleCount: 80,
-          spread: 70,
-          origin: { y: 0.6 },
-          colors: ['#005ba9', '#ffcc00', '#ed1c24', '#10b981'],
-        });
-      } catch (e) {
-        // ignore
-      }
-    }
-  }, [isPassed]);
-
   return (
     <div className="max-w-4xl mx-auto py-6 px-4 sm:px-6">
       {/* Top Header Card */}
@@ -72,88 +50,27 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-rose-800 leading-relaxed">
-                {result.cheatingReason || 'Sistem mendeteksi Anda keluar dari halaman web ujian atau membuka aplikasi lain saat mengerjakan.'} Sesuai regulasi training, ujian langsung dihentikan dan seluruh jawaban yang telah terisi otomatis dikirim dan dinilai seketika.
+                {result.cheatingReason || 'Sistem mendeteksi Anda keluar dari halaman web ujian atau membuka aplikasi lain saat mengerjakan.'} Sesuai regulasi training, ujian langsung dihentikan dan seluruh jawaban yang telah terisi otomatis dikirim ke sistem.
               </p>
             </div>
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-center gap-2 mb-4">
-          <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shadow-xs">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Hasil Ujian Berhasil Disimpan & Dikirim</span>
-          </div>
-          <div className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200 shadow-xs">
-            <CheckCircle2 className="w-4 h-4 text-blue-600 shrink-0" />
-            <span>Terintegrasi ke Google Form (GForm)</span>
-          </div>
+        <div className="w-16 h-16 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto mb-4 shadow-xs">
+          <CheckCircle2 className="w-9 h-9" />
         </div>
 
-        <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 mb-6">
-          Laporan Hasil Nilai Peserta
+        <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 mb-2">
+          Pengerjaan Ujian Sudah Berhasil Dikirim
         </h1>
 
-        {/* Score Ring / Hero Metric */}
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-6 sm:gap-10 my-4 pb-6 border-b border-slate-100">
-          <div className="relative flex items-center justify-center">
-            {/* Visual Circular Score */}
-            <div
-              className={`w-36 h-36 rounded-full flex flex-col items-center justify-center border-8 shadow-inner ${
-                isPassed
-                  ? 'border-emerald-500 bg-emerald-50/60 text-emerald-900'
-                  : 'border-rose-500 bg-rose-50/60 text-rose-900'
-              }`}
-            >
-              <span className="text-4xl font-black tracking-tight">{result.skor}</span>
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-                Skor Akhir
-              </span>
-            </div>
-            {isPassed && (
-              <div className="absolute -top-2 -right-1 bg-amber-400 text-slate-950 p-2 rounded-full shadow-xs">
-                <Sparkles className="w-5 h-5 fill-current" />
-              </div>
-            )}
-          </div>
+        <p className="text-xs sm:text-sm text-slate-600 max-w-lg mx-auto mb-5 leading-relaxed">
+          Terima kasih, seluruh jawaban ujian Anda telah tersimpan dan berhasil dikirim ke sistem.
+        </p>
 
-          <div className="text-left space-y-2">
-            <div>
-              <span className="text-xs text-slate-400 font-semibold uppercase tracking-wider">
-                Status Kelulusan
-              </span>
-              <div className="flex items-center gap-2 mt-0.5">
-                <span
-                  className={`text-lg font-black px-3 py-1 rounded-lg ${
-                    isPassed
-                      ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
-                      : 'bg-rose-100 text-rose-800 border border-rose-300'
-                  }`}
-                >
-                  {result.statusKelulusan}
-                </span>
-                <span className="text-xs text-slate-500">
-                  (KKM: {config.passingGrade} Poin)
-                </span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-4 pt-1">
-              <div>
-                <span className="text-[11px] text-slate-500">Jumlah Jawaban Benar</span>
-                <div className="text-base font-bold text-emerald-600 flex items-center gap-1">
-                  <Check className="w-4 h-4" />
-                  <span>{result.jumlahBenar} / {result.totalSoal} Soal</span>
-                </div>
-              </div>
-              <div>
-                <span className="text-[11px] text-slate-500">Durasi Pengerjaan</span>
-                <div className="text-base font-bold text-slate-800 flex items-center gap-1">
-                  <Clock className="w-4 h-4 text-blue-600" />
-                  <span>{result.durasiFormatted}</span>
-                </div>
-              </div>
-            </div>
-          </div>
+        <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-700 mb-6">
+          <Clock className="w-4 h-4 text-blue-600" />
+          <span>Durasi Pengerjaan: <strong>{result.durasiFormatted}</strong></span>
         </div>
 
         {/* Participant Identification Card */}
@@ -183,18 +100,8 @@ export const ResultScreen: React.FC<ResultScreenProps> = ({
               SBY
             </span>
           </div>
-          <div className="sm:col-span-2 flex items-center gap-2 text-slate-700 pt-1 border-t border-slate-200/60">
-            <span className="font-semibold text-slate-600">Jabatan:</span>
-            <span className={`px-2.5 py-0.5 rounded font-bold text-xs ${
-              result.jabatan?.includes('GRIL') || result.jabatan?.includes('GIRL') || result.jabatan === 'SCG'
-                ? 'bg-pink-100 text-pink-800 border border-pink-200'
-                : 'bg-blue-100 text-blue-800 border border-blue-200'
-            }`}>
-              {result.jabatan || 'CALON STORE CREW BOY (SCB)'}
-            </span>
-          </div>
           {result.tipeUjian && (
-            <div className="sm:col-span-2 flex items-center gap-2">
+            <div className="sm:col-span-2 flex items-center gap-2 pt-1 border-t border-slate-200/60">
               <span className="text-slate-500">Jenis Ujian:</span>
               <span className={`px-2 py-0.5 rounded font-bold text-[11px] ${
                 result.tipeUjian === 'Pre Test'
